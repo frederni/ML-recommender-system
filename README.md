@@ -16,7 +16,26 @@ The explorative project focused on recommender systems for retail data, in parti
 * `utils/metrics.py`: Implementation of the MAP@12 metric
 
 
-## Run the bundled-data benchmark
+## Benchmark next-week recommendations
+
+Run the chronological comparison on the bundled sample:
+
+```sh
+uv run --no-project --python 3.14 --with pandas python chronological_benchmark.py
+```
+
+To run it on the full [H&M competition data](https://www.kaggle.com/competitions/h-and-m-personalized-fashion-recommendations/data), supply the downloaded CSV files:
+
+```sh
+uv run --no-project --python 3.14 --with pandas python chronological_benchmark.py \
+  --transactions dataset/transactions_train.csv --articles dataset/articles.csv
+```
+
+By default, the benchmark uses the last three consecutive seven-day windows in the data. Each week compares all-history popularity, global popularity over the previous 28 days, and recent popularity in the customer's most purchased recent `index_group_no`. Category lists are filled from recent global popularity, which in turn is filled from all-history popularity. Repeat purchases are eligible, and MAP@12 scores the same customers for all three variants. Catalog coverage is the share of unique held-out customer–article pairs whose article was purchased before that week's cutoff. Use `--weeks`, `--lookback-days`, and `--k` to change the defaults.
+
+On the bundled sample, mean weekly MAP@12 was **0.005840** for recent global popularity, **0.003704** for recent category popularity, and **0.000000** for all-history popularity. With just 10–13 customers per week, these results are a smoke test; the full data is needed to compare the methods reliably.
+
+## Run the bundled-data random-pair benchmark
 
 From the repository root, with [uv](https://docs.astral.sh/uv/) installed:
 
