@@ -13,7 +13,7 @@ from sklearn.preprocessing import LabelEncoder
 from tqdm import tqdm
 from datetime import datetime
 from dataclasses import dataclass
-from collections import defaultdict
+from itertools import chain, islice
 import utils.metrics as metric
 import matplotlib
 import matplotlib.pyplot as plt
@@ -32,7 +32,7 @@ def load_min_data(filename: Union[str, Iterable]):
     if isinstance(filename, str):
         filename = [filename]
     for fn in filename:
-        df = pd.read_csv(fn)
+        df = pd.read_csv(fn, dtype={"article_id": str})
         # All min-datasets have an index column which has to be dropped:
         dfs.append(df.drop(df.columns[0], axis=1))
     return dfs
@@ -85,7 +85,7 @@ class Data_HM(Dataset):
                 raise ValueError(
                     "Both train portion and test portion cannot be None."
                     )
-            self.train_portion = 1 - test_portion
+            train_portion = 1 - test_portion
         self.batch_size = batch_size
         self.df_id, self.le_cust, self.le_art = self.generate_dataset(
             total_cases, portion_negatives, df_transactions
@@ -136,7 +136,12 @@ class Data_HM(Dataset):
         #   Then we make a 2-column dataframe on same form as `df_positive`
 
         df_np = df_transactions[["customer_id", "article_id"]].to_numpy()
-        neg_np = np.empty((n_negative, df_np.shape[1]), dtype="<U64")
+        purchased = set(map(tuple, df_np))
+        if n_negative and len(purchased) == (
+            df_transactions["customer_id"].nunique() * df_transactions["article_id"].nunique()
+        ):
+            raise ValueError("Cannot sample negatives: every customer-article pair was purchased")
+        negatives = []
         for i in range(n_negative):
             legit = False
             while not legit:
@@ -145,12 +150,11 @@ class Data_HM(Dataset):
                     range(df_np.shape[1])
                 ]
                 # Checking if random sample actually exists:
-                legit = not (
-                    (df_np[:, 0] == sample[0]) & (df_np[:, 1] == sample[1])
-                ).any()
-            neg_np[i, :] = sample
-        neg_np = np.column_stack((neg_np, [0] * neg_np.shape[0]))
-        df_negative = pd.DataFrame(neg_np, columns=df_positive.columns)
+                legit = tuple(sample) not in purchased
+            negatives.append(sample)
+        df_negative = pd.DataFrame(negatives, columns=["customer_id", "article_id"])
+        df_negative = df_negative.astype(df_positive.dtypes.drop("label"))
+        df_negative["label"] = 0
         # Return a shuffled concatenation of the two dataframes
         full_data = (
             pd.concat((df_positive, df_negative))
@@ -181,8 +185,8 @@ class Data_HM(Dataset):
         return len(self.df_id.index)
 
     def __getitem__(self, idx):
-        row, label = self.df_id.iloc[idx, :-1].values, self.df_id.iloc[idx, -1]
-        label = int(label)  # Stored as str initially
+        row = self.df_id.iloc[idx, :-1].to_numpy(dtype=np.int64, copy=True)
+        label = int(self.df_id.iloc[idx, -1])
         if self.transform:
             row = self.transform(row)
         if self.target_transform:
@@ -195,13 +199,14 @@ class Data_HM(Dataset):
         Returns:
             Tuple[Subset, Subset]: Train and validation subsets
         """
-        length = len(self)
-        train_size = int(length * self.train_portion)
-        valid_size = length - train_size
-        train, val = torch.utils.data.random_split(
-            self, [train_size, valid_size]
-            )
-        return train, val
+        pair_ids = self.df_id.groupby(["customer_id", "article_id"], sort=False).ngroup().to_numpy()
+        n_pairs = int(pair_ids.max()) + 1 if len(pair_ids) else 0
+        pair_order = torch.randperm(n_pairs).numpy()
+        in_train = np.zeros(n_pairs, dtype=bool)
+        in_train[pair_order[:int(n_pairs * self.train_portion)]] = True
+        mask = in_train[pair_ids]
+        return (torch.utils.data.Subset(self, np.flatnonzero(mask)),
+                torch.utils.data.Subset(self, np.flatnonzero(~mask)))
 
     def get_data_from_subset(self, subset: torch.utils.data.Subset):
         """Retrieve data from Subset object directly"""
@@ -359,6 +364,10 @@ class HM_model(torch.nn.Module):
             num_embeddings=num_articles, embedding_dim=embedding_size,
             sparse=sparse
         )
+        # Unit-variance embeddings give a dot product with std sqrt(width).
+        # Scale the initialization so the sigmoid starts in its useful range.
+        torch.nn.init.normal_(self.customer_embed.weight, std=embedding_size ** -0.25)
+        torch.nn.init.normal_(self.art_embed.weight, std=embedding_size ** -0.25)
         if not bias_nodes:  # Default is that we DO have biases
             # They're added lienarly so this should give no effect
             self.customer_bias = lambda row: 0
@@ -368,6 +377,8 @@ class HM_model(torch.nn.Module):
                 num_customer, 1, sparse=sparse)
             self.article_bias = torch.nn.Embedding(
                 num_articles, 1, sparse=sparse)
+            torch.nn.init.zeros_(self.customer_bias.weight)
+            torch.nn.init.zeros_(self.article_bias.weight)
 
     def forward(self, customer_row, article_row):
         """The forward pass used in model training (matrix factorization)
@@ -423,6 +434,16 @@ class HM_Extended(HM_model):
 
         self.article_MLP = torch.nn.Linear(embedding_size * 3, embedding_size)
         self.customer_MLP = torch.nn.Linear(embedding_size * 2, embedding_size)
+        if bias_nodes:
+            # The two sigmoid towers start near 0.5 per component, so their
+            # dot product starts near width / 4 even with independent inputs.
+            torch.nn.init.constant_(self.customer_bias.weight, -embedding_size / 8)
+            torch.nn.init.constant_(self.article_bias.weight, -embedding_size / 8)
+        else:
+            initial_activation = min(0.5, embedding_size ** -0.5)
+            offset = np.log(initial_activation / (1 - initial_activation))
+            torch.nn.init.constant_(self.customer_MLP.bias, offset)
+            torch.nn.init.constant_(self.article_MLP.bias, offset)
 
     def article_transform(self, article, garment_group, index_group):
         """Concatenates each article embedding through its linear layer,
@@ -448,7 +469,7 @@ class HM_Extended(HM_model):
             row[:, i] for i in range(5)
         ]
         # Manipulate IDs to be zero-indexed, thus we don't need label encoders.
-        age[age < 0] = 36  # Cast NaNs to average of all customers, 36
+        age = torch.where(age > 0, age, 36)
         garment_group = garment_group - 1001
         index_group = index_group - 1
         age = age - 1
@@ -464,9 +485,11 @@ class HM_Extended(HM_model):
 
 # Class method to HM_Extended
 def _extend_row_data(
-    self: HM_Extended,
+    self: Data_HM,
     customer_rows: Iterable[str],
-    article_rows: Iterable[str]
+    article_rows: Iterable[str],
+    customer_data=None,
+    article_data=None,
 ) -> pd.DataFrame:
     """Adds the given customer/article rows to dataset-object (not in-place)
 
@@ -478,45 +501,32 @@ def _extend_row_data(
     Returns:
         pd.DataFrame: Modified self.df_id with the additional info
     """
-    customer_rows = ["customer_id"] + customer_rows
-    article_rows = ["article_id"] + article_rows
-
-    # Find original customer and article IDs present in dataset
-    df_decoded = self.df_id.copy()
-    df_decoded["article_id"] = self.le_art.inverse_transform(
-        df_decoded["article_id"]
-    )
-    df_decoded["customer_id"] = self.le_cust.inverse_transform(
-        df_decoded["customer_id"]
-    )
-    enc_customers, enc_articles = load_kaggle_assets(
-        to_download=["customers.csv", "articles.csv"]
-    )
-    enc_customers = enc_customers[
-        enc_customers["customer_id"].isin(df_decoded["customer_id"])
-    ]
-    enc_articles = enc_articles[
-        enc_articles["article_id"].isin(df_decoded["article_id"])
-    ]
-
-    enc_customers["customer_id"] = self.le_cust.transform(
-        enc_customers["customer_id"]
-    )
-    enc_articles["article_id"] = self.le_art.transform(
-        enc_articles["article_id"]
-    )
-    df_ext = self.df_id.merge(enc_customers[customer_rows]).merge(
-        enc_articles[article_rows]
-    )
-    # Ensure that last column is the label
-    ordered_columns = df_ext.columns[df_ext.columns != "label"].append(
-        pd.Index(["label"])
-    )
-    logging.debug(
-        f"df_id has been extended with\
-            {', '.join(customer_rows[1:]+article_rows[1:])}"
-    )
-    return df_ext[ordered_columns]
+    df_ext = self.df_id[["customer_id", "article_id"]].copy()
+    for key, fields, source, encoder, filename in (
+        ("customer_id", customer_rows, customer_data, self.le_cust, "customers.csv"),
+        ("article_id", article_rows, article_data, self.le_art, "articles.csv"),
+    ):
+        if not fields:
+            continue
+        if source is None:
+            path = os.path.join("dataset", filename)
+            if os.path.isfile(path):
+                source = pd.read_csv(path, dtype={key: encoder.classes_.dtype})
+            else:
+                source, = load_kaggle_assets([filename])
+        ids = pd.Series(encoder.inverse_transform(df_ext[key]), index=df_ext.index)
+        metadata = source.set_index(key)
+        for field in fields:
+            df_ext[field] = ids.map(metadata[field])
+    if "age" in df_ext:
+        df_ext["age"] = df_ext["age"].fillna(36).clip(lower=1).astype(int)
+    for field in ("garment_group_no", "index_group_no"):
+        if field in df_ext:
+            if df_ext[field].isna().any():
+                raise ValueError(f"Missing {field} for one or more articles")
+            df_ext[field] = df_ext[field].astype(int)
+    df_ext["label"] = self.df_id["label"]
+    return df_ext
 
 
 @dataclass
@@ -566,7 +576,7 @@ def train_one_epoch(
         float: Total loss for current epoch
     """
     epoch_loss = 0
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = next(model.parameters()).device
     for item in data.get_DataLoader(trainDL=True):
         item = tuple(t.to(device) for t in item)
         row, label = item
@@ -577,16 +587,14 @@ def train_one_epoch(
             pred = model(row)
         else:
             pred = model(row[:, 0], row[:, 1])
-        loss_value = loss(pred.view(-1), torch.FloatTensor(
-            label.tolist()
-        ).to(device))
+        loss_value = loss(pred.view(-1), label.to(pred.dtype))
         loss_value.backward()
         optimizer.step()
-        epoch_loss += loss_value
+        epoch_loss += loss_value.item() * label.numel()
     if verbose:
         logging.info(f"\t| Training loss for epoch\
             {epoch_num+1}: {epoch_loss}")
-    return epoch_loss
+    return epoch_loss / len(data.train)
 
 
 def train(model, data, params, baseline: bool = True, plot_loss: bool = False):
@@ -604,7 +612,9 @@ def train(model, data, params, baseline: bool = True, plot_loss: bool = False):
     Returns:
         float: Validation loss for the last (computed) epoch
     """
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = next(model.parameters()).device
+    if not len(data.train) or not len(data.val):
+        raise ValueError("Training and validation both require at least one pair")
     # Uses binary cross entropy at the moment.
     loss_metric = params.lossfnc().to(device)
     if params.optimizer == "SparseAdam":
@@ -620,7 +630,7 @@ def train(model, data, params, baseline: bool = True, plot_loss: bool = False):
 
     # Adjust lr once model stops improving using scheduler
     lr_scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
-        optimizer, min_lr=params.min_lr, verbose=params.verbose
+        optimizer, min_lr=params.min_lr
     )
 
     save_loss = params.save_loss
@@ -634,7 +644,6 @@ def train(model, data, params, baseline: bool = True, plot_loss: bool = False):
 
     for epoch in tqdm(range(params.epochs)):
         model.train()
-        dataloader_train = data.get_DataLoader(trainDL=True)
         dataloader_valid = data.get_DataLoader(trainDL=False)
         epoch_loss = train_one_epoch(
             model,
@@ -649,37 +658,28 @@ def train(model, data, params, baseline: bool = True, plot_loss: bool = False):
             # Validate step
             model.eval()
             valid_loss = 0.0
-            for item in dataloader_valid:
-                item = tuple(t.to(device) for t in item)
-                row, label = item
-                if not baseline:
-                    row = row.int()
-                    pred = model(row)
-                else:
-                    pred = model(row[:, 0], row[:, 1])
-                loss = loss_metric(
-                    pred.view(-1), torch.FloatTensor(label.tolist()).to(device)
-                )
-                valid_loss = loss.item() * row.size(0)
+            with torch.inference_mode():
+                for row, label in dataloader_valid:
+                    row, label = row.to(device), label.to(device)
+                    pred = model(row) if not baseline else model(row[:, 0], row[:, 1])
+                    loss = loss_metric(pred.view(-1), label.to(pred.dtype))
+                    valid_loss += loss.item() * label.numel()
+            valid_loss /= len(data.val)
 
             lr_scheduler.step(valid_loss)  # Update lr scheduler
             if params.verbose:
                 logging.info(f"Provisory results for epoch {epoch+1}:")
                 logging.info(
                     f"Loss for training set\t\
-                        {epoch_loss.tolist() / len(dataloader_train)}"
+                         {epoch_loss}"
                 )
                 logging.info(
                     f"Loss for validation set\t\
-                        {valid_loss / len(dataloader_valid)}"
+                         {valid_loss}"
                 )
             if save_loss:
-                train_losses.append(
-                    epoch_loss.tolist() / len(dataloader_train)
-                )
-                valid_losses.append(
-                    valid_loss / len(dataloader_valid)
-                )
+                train_losses.append(epoch_loss)
+                valid_losses.append(valid_loss)
     if save_loss:
         fn_append = save_loss if isinstance(save_loss, str) else ""
         save_dir = os.path.join("results", datetime.today().strftime(
@@ -707,7 +707,7 @@ def train(model, data, params, baseline: bool = True, plot_loss: bool = False):
             # # If you want to remove the csv files of the losses,
             # # you can call `os.remove(filename)` here
             # os.remove(filename)
-    return valid_loss / len(dataloader_valid)
+    return valid_loss
 
 
 def load_dataset_and_train(
@@ -722,12 +722,17 @@ def load_dataset_and_train(
     runs the train method. Will also save trained model"""
 
     # Load data
+    df_c = df_a = None
     if use_min_dataset:
         df_c, df_a, df_t = load_min_data(
             [
                 f"dataset_sample/{n}_min.csv"
                 for n in ("customer", "articles", "transactions")
             ]
+        )
+        data = Data_HM_Complete(
+            hyperparams.dataset_cases, hyperparams.dataset_portion_negatives, df_t,
+            hyperparams.dataset_batch_size, train_portion=hyperparams.dataset_train_portion,
         )
     elif hyperparams.dataset_full:
         logging.debug("Creating full dataset object")
@@ -742,12 +747,7 @@ def load_dataset_and_train(
         data = Data_HM_Complete(**dataset_params)
         logging.debug("Full dataset object done!")
     elif persisted_dataset_path is None:
-        df_c = pd.read_csv("dataset/customers.csv")
-        # Articles IDs all start with 0 which disappears if cast to a number
-        df_a = pd.read_csv("dataset/articles.csv", dtype={"article_id": str})
         df_t = pd.read_csv(transactions_path, dtype={"article_id": str})
-        df_c = clean_customer_data(df_c)
-        df_a = clean_article_data(df_a)
 
         dataset_params = {
             "total_cases": hyperparams.dataset_cases,
@@ -767,7 +767,8 @@ def load_dataset_and_train(
         logging.debug("Read dataset successfully")
 
     model = load_model(
-        baseline, data, hyperparams.embedding_size, hyperparams.bias_nodes
+        baseline, data, hyperparams.embedding_size, hyperparams.bias_nodes,
+        customer_data=df_c, article_data=df_a,
     )
     logging.debug("Created model sucessfully")
     last_valid_loss = train(model, data, hyperparams, baseline, plot_loss=True)
@@ -794,32 +795,18 @@ def get_k_most_purchased(
             df = pd.read_csv(transactions_path, dtype={"article_id": str})
     else:
         df = transactions_path
-    if by_index_group:
-        logging.debug(f"Accessing topk based on index group {by_index_group}")
-        _, df_articles = load_kaggle_assets(["customers.csv", "articles.csv"])
+    if by_index_group is not False:
+        if "index_group_no" not in df:
+            df_articles, = load_kaggle_assets(["articles.csv"])
+            df = df.merge(df_articles[["article_id", "index_group_no"]], on="article_id")
         if bulk_index_group is not None:
-            out = []
-            for index_group in bulk_index_group:
-                df_i = df[df["index_group_no"] == index_group]
-                out.append(
-                    df_i.groupby("article_id")
-                    .agg("customer_id")
-                    .count()
-                    .sort_values(ascending=False)
-                    .head(k)
-                    .index.values
-                )
-            return out
-
-        df_articles[df_articles["index_group_no"] == by_index_group]
-        df_articles = df_articles[["article_id", "index_group_no"]]
-        df = df.merge(df_articles, on="article_id")
+            return [get_k_most_purchased(k, df, by_index_group=group)
+                    for group in bulk_index_group]
+        df = df[df["index_group_no"] == by_index_group]
 
     return (
-        df.groupby("article_id")
-        .agg("customer_id")
-        .count()
-        .sort_values(ascending=False)
+        df.groupby("article_id").size()
+        .sort_values(ascending=False, kind="stable")
         .head(k)
         .index.values
     )
@@ -1006,7 +993,7 @@ def load_kaggle_assets(
         zf.close()
 
         # Customers-file does not require dtype specification, the others do
-        if i == 0:
+        if file == "customers.csv":
             df = pd.read_csv(file)
         else:
             df = pd.read_csv(file, dtype={"article_id": str})
@@ -1037,6 +1024,9 @@ def load_model(
     emb_sz: int = 500,
     bias: bool = True,
     sparse: bool = False,
+    *,
+    customer_data=None,
+    article_data=None,
 ) -> object:
     """Based on baseline flag, retrieves model and ensures
     column types are correct.
@@ -1056,7 +1046,8 @@ def load_model(
         object: HM_model or HM_Extended
     """
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    n_cust, n_art, *_ = data.df_id.nunique()
+    n_cust = int(data.df_id["customer_id"].max()) + 1
+    n_art = int(data.df_id["article_id"].max()) + 1
     if baseline:
         model = HM_model(
             n_cust, n_art, embedding_size=emb_sz, bias_nodes=bias,
@@ -1073,12 +1064,13 @@ def load_model(
         else:
             logging.debug("Transforming df_id to work for extended model")
             data.df_id = _extend_row_data(
-                data, ["age"], ["garment_group_no", "index_group_no"]
+                data, ["age"], ["garment_group_no", "index_group_no"],
+                customer_data=customer_data, article_data=article_data,
             )
         # age/idxgroup/ggroup have to be the max instead of nunique
-        n_age, n_idxgroup, n_garmentgroup = (
-            data.df_id.max()[2:5].values.astype(int)
-        )
+        n_age = max(36, int(data.df_id["age"].max()))
+        n_idxgroup = int(data.df_id["index_group_no"].max())
+        n_garmentgroup = int(data.df_id["garment_group_no"].max()) - 1000
 
         model = HM_Extended(
             num_customer=n_cust,
@@ -1283,55 +1275,79 @@ def split_test_set_file():
 # >>>>> INFERENCE
 
 
-def predictions_aggregator(data: Data_HM, by_index: bool = True):
+def predictions_aggregator(data: Data_HM, by_index: bool = True, k: int = 12, *, article_data=None):
     """Get k top predictions for customer only based on
     what index group it has the most purchases in"""
-    if not by_index:
-        df = data.df_id[data.df_id["label"] == 1].drop("label", axis=1)
-        top_predictions = get_k_most_purchased(12, df).tolist()
-        return {
-            customer: [top_predictions] for customer in df[
-                "customer_id"
-            ].unique()
-            }
+    train = data.get_data_from_subset(data.train)
+    train = train[train["label"] == 1]
+    valid = data.get_data_from_subset(data.val)
+    customers = valid.loc[valid["label"] == 1, "customer_id"].unique()
+    popular = get_k_most_purchased(train["article_id"].nunique(), train).tolist()
+    seen = train.groupby("customer_id")["article_id"].agg(set).to_dict()
+    rankings, favorites = {}, {}
+    if by_index:
+        if "index_group_no" not in train:
+            groups = _extend_row_data(data, [], ["index_group_no"], article_data=article_data)
+            train = train.assign(index_group_no=groups.loc[train.index, "index_group_no"])
+        rankings = {group: get_k_most_purchased(len(txns), txns).tolist()
+                    for group, txns in train.groupby("index_group_no")}
+        favorites = train.groupby("customer_id")["index_group_no"].agg(
+            lambda groups: groups.mode().iloc[0]
+        ).to_dict()
 
-    df = _extend_row_data(data, [], ["index_group_no"])  # df_id
-    train = data.get_data_from_subset(data.train)  # train set of df_id
-    df = df.merge(train)
-    df = df[df["label"] == 1].drop("label", axis=1)
-    logging.debug(f"DF has now rows {df.columns} and is of length {len(df)}.")
-    all_index_groups = df["index_group_no"].unique()
-    all_top_predictions = get_k_most_purchased(
-        k=12,
-        transactions_path=df,
-        pass_as_df=True,  # TODO unused currently
-        by_index_group=True,
-        bulk_index_group=all_index_groups,
-    )
-    top_predictions = {
-        index_group: value
-        for index_group, value in zip(all_index_groups, all_top_predictions)
-    }
-    logging.debug(top_predictions)
-    best_preds = {}
-    group = (
-        df
-        .groupby("customer_id")
-        .agg({"index_group_no": list})
-        .reset_index()
-    )
-    group["index_group_no"] = group["index_group_no"].apply(
-        lambda lst: max(set(lst), key=lst.count)
-    )
-    for idx, row in group.iterrows():
-        best_preds[row.customer_id] = [
-            top_predictions[row.index_group_no].tolist()
-        ]
+    predictions = {}
+    for customer in customers:
+        excluded = seen.get(customer, set()).copy()
+        candidates = chain(rankings.get(favorites.get(customer), ()), popular)
 
-    return best_preds
+        def unseen_items():
+            for article in candidates:
+                if article not in excluded:
+                    excluded.add(article)
+                    yield article
+
+        predictions[customer] = [list(islice(unseen_items(), max(0, k)))]
+    return predictions
 
 
 @torch.inference_mode()
+def rank_customers(model, data, k: int = 12, baseline: bool = False) -> dict:
+    """Rank training-catalog articles for warm users with held-out purchases."""
+    model.eval()
+    train = data.get_data_from_subset(data.train)
+    train = train[train["label"] == 1]
+    valid = data.get_data_from_subset(data.val)
+    warm = train[train["customer_id"].isin(valid.loc[valid["label"] == 1, "customer_id"])]
+    if k <= 0 or warm.empty:
+        return {}
+    customer_fields = ["customer_id"] if baseline else ["customer_id", "age"]
+    article_fields = ["article_id"] if baseline else ["article_id", "garment_group_no", "index_group_no"]
+    customers = warm.drop_duplicates("customer_id")[customer_fields]
+    catalog = train.drop_duplicates("article_id").sort_values("article_id")[article_fields]
+    device = next(model.parameters()).device
+    articles = torch.as_tensor(catalog.to_numpy(dtype=np.int64, copy=True), device=device)
+    seen_rows = warm.groupby("customer_id")["article_id"].agg(set)
+    catalog_positions = {article: pos for pos, article in enumerate(catalog["article_id"])}
+    predictions = {}
+    for customer, *features in customers.itertuples(index=False, name=None):
+        scores = []
+        for batch in articles.split(max(data.batch_size, 256)):
+            user = torch.full_like(batch[:, 0], customer)
+            if baseline:
+                pred = model(user, batch[:, 0])
+            else:
+                age = torch.full_like(user, features[0])
+                inputs = torch.stack((user, batch[:, 0], age, batch[:, 1], batch[:, 2]), dim=1)
+                pred = model(inputs)
+            scores.append(pred.flatten())
+        scores = torch.cat(scores)
+        seen = seen_rows[customer]
+        scores[[catalog_positions[item] for item in seen]] = -torch.inf
+        order = torch.argsort(scores, descending=True, stable=True)[:min(k, len(articles) - len(seen))]
+        predictions[customer] = [articles[order, 0].tolist()]
+    return predictions
+
+
 def topk_for_all_customers(
     model_path,
     test_data,
@@ -1340,116 +1356,29 @@ def topk_for_all_customers(
     n_customer_threshold: int = 100,
     remove_pth_file_after_load: bool = False,
 ) -> dict:
-    """Make dictionary on form {customer: [art_1, ..., art_k]}
-    for k highest predicted articles, for each customer and article
-    in the *validation set*"""
-
-    def _update_out_dict(all_preds: defaultdict):
-        """Helper to add predictions to out_dict"""
-        for customer_dict in all_preds:
-            k_i = min(k, len(all_preds[customer_dict]))
-            keys_i = np.array(list(all_preds[customer_dict].keys()))
-            values_i = list(all_preds[customer_dict].values())
-            top_ind = np.argpartition(values_i, -k_i)[-k_i:]
-            out_dict[customer_dict] = [keys_i[top_ind].tolist()]
-
-    def iterate_through_extended_model(all_preds: defaultdict):
-        """Internal method if predictions are not for baseline"""
-        logging.debug("Entered extended iterating method")
-        customer_count = 0
-        for customer_row in tqdm(valid_customers):
-            customer_i = customer_row[0].item()  # Don't include age data
-            customer_count += 1
-            for article_rows in valid_articles:
-                # TODO might need row = row.int()
-                bz = article_rows.shape[0]
-                customer_rows = customer_row.expand(bz, 2)
-                row = torch.concat(
-                    (
-                        customer_rows[:, 0].reshape((bz, 1)),
-                        article_rows[:, 0].reshape((bz, 1)),
-                        customer_rows[:, 1].reshape((bz, 1)),
-                        article_rows[:, 1:].reshape((bz, 2)),
-                    ),
-                    dim=1,
-                )
-                pred = model(row).view(-1)
-                for i, pred_i in enumerate(pred):
-                    article_i = row[i, 1].item()
-                    all_preds[customer_i][article_i] = pred_i
-            if customer_count % n_customer_threshold == 0:
-                # Clears all predictions again to save memory
-                logging.debug("(new) Sending batch to out dict...")
-                _update_out_dict(all_preds)
-                # Free memory and re-initiate defaultdict
-                del all_preds
-                all_preds = defaultdict(dict)
-
-    # Initialize model and dataset
-    all_preds = defaultdict(
-        dict
-    )  # Essentially a 2D-dict, see `collections.defaultdict`
-
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    model = load_model(baseline, test_data, emb_sz=500)
-    model.load_state_dict(torch.load(
-        model_path, map_location=torch.device(device)
-    ))
+    """Load a checkpoint, then rank articles. The old batching argument is retained."""
+    state = torch.load(model_path, map_location="cpu", weights_only=True)
+    model = load_model(baseline, test_data, emb_sz=state["customer_embed.weight"].shape[1],
+                       bias="customer_bias.weight" in state)
+    if not baseline:
+        # Legacy checkpoints may have different feature-table sizes.
+        feature_sizes = {
+            "age_embed": int(test_data.df_id["age"].where(test_data.df_id["age"] > 0, 36).max()),
+            "indexgroup_embed": int(test_data.df_id["index_group_no"].max()),
+            "garmentgroup_embed": int(test_data.df_id["garment_group_no"].max()) - 1000,
+        }
+        for name, required in feature_sizes.items():
+            current = getattr(model, name)
+            size, dim = state[f"{name}.weight"].shape
+            if size < required:
+                raise ValueError(f"Checkpoint {name} has {size} rows; data requires {required}")
+            if size != current.num_embeddings:
+                setattr(model, name, torch.nn.Embedding(size, dim, device=current.weight.device))
+    model.load_state_dict(state)
+    predictions = rank_customers(model, test_data, k=k, baseline=baseline)
     if remove_pth_file_after_load:
-        logging.info(f"Removing pth-file {model_path}")
         os.remove(model_path)
-    model.eval()
-
-    # Access validation data
-    data = test_data.get_data_from_subset(test_data.val).to_numpy()
-    if not baseline:
-        _, customer_idx = np.unique(data[:, 0], return_index=True)
-        valid_customers = data[customer_idx, :]
-        valid_customers = valid_customers[:, [0, 2]]  # customer id and age
-        logging.debug(f"Customers with age component,\n{valid_customers}")
-        _, article_idx = np.unique(data[:, 1], return_index=True)
-        valid_articles = data[article_idx, :]
-        valid_articles = valid_articles[:, [1, 3, 4]]  # article data
-    else:
-        valid_customers = np.unique(data[:, 0])
-        valid_articles = np.unique(data[:, 1])
-    valid_customers, valid_articles = torch.IntTensor(valid_customers).to(
-        device
-    ), torch.IntTensor(valid_articles).to(device)
-    from math import ceil
-
-    # Create batches of articles similar to the model batch size
-    valid_articles = np.array_split(
-        valid_articles, ceil(valid_articles.shape[0] / test_data.batch_size)
-    )
-    out_dict = dict()
-    logging.info("Computing predictions for customers ...")
-    if not baseline:
-        iterate_through_extended_model(
-            all_preds
-        )  # model,valid_customers,test_data,n_customer_threshold,all_preds)
-    else:
-        logging.debug("Entered iteration through baseline data")
-        customer_count = 0
-        for customer in tqdm(valid_customers):
-            customer_count += 1
-            for article in valid_articles:
-                # For customer 3, we pass model([3, ..., 3], [a1, ..., an])
-                customer_exp = customer.expand(article.shape[0])
-                pred = model(customer_exp, article).view(-1)
-                for i, pred_i in enumerate(pred):
-                    all_preds[customer.item()][article[i]] = pred_i
-            if customer_count % n_customer_threshold == 0:
-                # Clears all predictions again to save memory
-                logging.debug("Sending batch to out dict...")
-                _update_out_dict(all_preds)
-                # Free memory and re-initiate defaultdict
-                del all_preds
-                all_preds = defaultdict(dict)
-
-    # Call this once more for the last n<n_customer_threshold customers
-    _update_out_dict(all_preds)
-    return out_dict
+    return predictions
 
 
 @torch.inference_mode()
@@ -1458,7 +1387,7 @@ def compute_map(
     test_data: Data_HM,
     k: int = 12,
     use_all_data_as_ground_truth: bool = False,
-) -> pd.DataFrame:
+) -> np.ndarray:
     """Compute average precision @k for predicted entries
     `out_dict` from previous function
 
@@ -1471,7 +1400,7 @@ def compute_map(
                 will only consider validation set. Defaults to False.
 
     Returns:
-        pd.DataFrame: Average precision for all customers such that its
+        np.ndarray: Average precision for all customers with relevant items; its
         .mean() is the MAP@k value
     """
     if use_all_data_as_ground_truth:
@@ -1506,48 +1435,17 @@ def compute_map(
         logging.debug(f"Head of ground_truth\n{ground_truth.head()}")
     else:
         logging.debug("Loading only data in validation set")
-        # This only checks the true values of the (training and) validation set
+        valid = test_data.get_data_from_subset(test_data.val)
         ground_truth = (
-            test_data.df_id[test_data.df_id["label"] == 1]
+            valid[valid["label"] == 1]
             .groupby("customer_id")
             .agg({"article_id": list})
             .reset_index()
         )
-    # Load model predictions to dataframe
-    logging.debug("Converting best_preds to dataframe")
-    preds = pd.DataFrame.from_dict(best_preds, orient="index").reset_index()
-    preds.columns = ["customer_id", "est_article_id"]
-    logging.debug(f"Head of preds\n{preds.head()}")
-
-    # Remove duplicates (i.e. where U bought V several times)
-    ground_truth["article_id"] = ground_truth["article_id"].apply(
-        lambda c: list(set(c))
-    )
-    logging.debug("Merging ground truth with preds")
-    merged = ground_truth.merge(preds)
-    # Just having a look making sure everything looks good with the new thing
-    logging.debug(f"Columns of merged DF: {merged.columns}")
-    logging.debug(
-        f"Merged has length {len(merged)} and preds had {len(preds)}."
-    )
-
-    logging.debug("Computing MAP ...")
-    # Compute average precision here
-    average_precision = np.zeros(merged.shape[0])
-    for row_num, row in tqdm(merged.iterrows()):
-        ap = 0
-        truth = np.array(row.article_id)
-        preds = np.array(row.est_article_id)
-        for i in range(1, k + 1):
-            if preds[i - 1] in truth:
-                ap = ap + len(np.intersect1d(preds[:i], truth)) / i
-        average_precision[row_num] = ap / min(
-            k, len(row.est_article_id), len(row.article_id)
-        )
-
-    # Returns average precision for each customer instead of taking the mean,
-    # which gives us MAP@k
-    return average_precision
+    return np.array([
+        metric.apk(k, best_preds.get(customer, [[]])[0], articles)
+        for customer, articles in ground_truth.itertuples(index=False, name=None)
+    ], dtype=float)
 
 
 def try_except_action(action):
@@ -1560,11 +1458,9 @@ def try_except_action(action):
         except Exception as e:
             logging.exception(f"Exception in {action_name}!\n{e}")
         else:
-            logging.deug(
+            logging.debug(
                 f"Successfully done with action {action_name}. Exiting ..."
                 )
-        finally:
-            return None
 
     return wrapper
 
@@ -1869,6 +1765,39 @@ def action_predvalues():
     logging.debug(f"Saved plot to {save_path}")
 
 
+def action_sample():
+    """Compare the existing recommenders on the same bundled-data holdout."""
+    torch.manual_seed(42)
+    torch.set_num_threads(1)
+    customers, articles, transactions = load_min_data([
+        f"dataset_sample/{name}_min.csv"
+        for name in ("customer", "articles", "transactions")
+    ])
+    data = Data_HM_Complete(
+        2 * len(transactions), 0.5, transactions, 128,
+        train_portion=0.7, random_seed=42,
+    )
+    train_rows = data.get_data_from_subset(data.train).query("label == 1")
+    valid_rows = data.get_data_from_subset(data.val).query("label == 1")
+    held_out = valid_rows.drop_duplicates(["customer_id", "article_id"])
+    coverage = held_out["article_id"].isin(train_rows["article_id"]).mean()
+    print(f"Random pair holdout: {valid_rows.customer_id.nunique()} customers; "
+          f"{coverage:.1%} of held-out pairs have an article in the training catalog.")
+    popularity = predictions_aggregator(data, by_index=False)
+    category_popularity = predictions_aggregator(data, article_data=articles)
+    for name, predictions in (("Popularity", popularity), ("Category popularity", category_popularity)):
+        print(f"{name}: MAP@12 = {compute_map(predictions, data).mean():.6f}")
+    params = Hyperparameters(epochs=20, lr_rate=0.01, embedding_size=32, save_loss=False)
+    for name, baseline in (("Matrix factorization", True), ("Extended model", False)):
+        torch.manual_seed(42)
+        model = load_model(baseline, data, params.embedding_size,
+                           customer_data=customers, article_data=articles)
+        loss = train(model, data, params, baseline)
+        predictions = {**popularity, **rank_customers(model, data, baseline=baseline)}
+        print(f"{name}: MAP@12 = {compute_map(predictions, data).mean():.6f}; "
+              f"validation BCE = {loss:.4f}")
+
+
 if __name__ == "__main__":
 
     logging.basicConfig(
@@ -1885,10 +1814,12 @@ if __name__ == "__main__":
     action = args.action
     logging.debug(f"4-shh-compatible called with action flag: {action}")
     possible_actions = (
-        "(hyperparams, map, savemodel, baseline, fulldata, predvalues)"
+        "(sample, hyperparams, map, savemodel, baseline, fulldata, predvalues)"
     )
 
-    if action == "hyperparams":
+    if action == "sample":
+        action_sample()
+    elif action == "hyperparams":
         action_hyperparams()
     elif action == "map":
         action_map()

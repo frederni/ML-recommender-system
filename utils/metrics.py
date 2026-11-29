@@ -17,16 +17,27 @@ def prec(k: int, preds: np.ndarray, true: np.ndarray) -> float:
     return len(np.intersect1d(preds[:k], true))/k
 
 def rel(k: int, preds: np.ndarray, true: np.ndarray) -> int:
-    if k > len(preds):
-        k = len(preds) # TODO this might introduce errors?
-    return int(preds[k-1] in true)
+    return int(0 < k <= len(preds) and preds[k - 1] in true)
+
+
+def apk(k, preds, true) -> float:
+    relevant = set(true)
+    denominator = min(k, len(relevant))
+    if denominator <= 0:
+        return 0.0
+    score = 0.0
+    hits = 0
+    for rank, item in enumerate(preds[:k], 1):
+        if item in relevant:
+            relevant.remove(item)
+            hits += 1
+            score += hits / rank
+    return score / denominator
 
 def MAPk(k, preds, true) -> float:
-    return np.mean([
-        np.sum([prec(i,p,t)*rel(i,p,t) for i in range(1,k+1)])/\
-            min(k, len(true))\
-                for t, p in zip(true, preds)
-    ])
+    if len(preds) != len(true):
+        raise ValueError("Predictions and ground truth must contain the same number of users")
+    return float(np.mean([apk(k, p, t) for t, p in zip(true, preds)]))
 
 # Tests
 
